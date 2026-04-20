@@ -58,6 +58,7 @@ jest.mock('../src/converters/xmlStreaming', () => ({
 // We need to access internal functions, so we'll test through the exported module
 const handlersModule = require('../src/server/handlers');
 const convertRequestToOpenAI = require('../src/converters/request').convertRequestToOpenAI;
+const originalFetch = global.fetch;
 
 describe('Request Handlers', () => {
     describe('createMessagesHandler', () => {
@@ -191,6 +192,7 @@ describe('Error Response Handling', () => {
         beforeEach(() => {
             jest.clearAllMocks();
             convertRequestToOpenAI.mockReturnValue({ model: 'gpt-4', messages: [] });
+            global.fetch = originalFetch;
             mockReply = {
                 header: jest.fn().mockReturnThis(),
                 code: jest.fn().mockReturnThis(),
@@ -270,6 +272,59 @@ describe('Error Response Handling', () => {
 
             await handler({ body: { ...mockRequestBase, stream: false } }, mockReply);
             // Verify no error was thrown and function completed
+            expect(mockReply.send).toHaveBeenCalled();
+        });
+
+        it('should short-circuit Anthropic web search requests before OpenAI conversion', async () => {
+            global.fetch = jest.fn().mockResolvedValue({
+                ok: true,
+                text: async () => `
+                    <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fopenai.com%2Fnewsroom%2F&amp;rut=abc">OpenAI News</a>
+                `,
+            } as Response);
+
+            const handler = handlersModule.createMessagesHandler(config);
+
+            await handler({
+                body: {
+                    model: 'claude-haiku-4-5-20251001',
+                    max_tokens: 128,
+                    stream: false,
+                    messages: [{ role: 'user', content: 'Perform a web search for the query: OpenAI latest news 2026' }],
+                    tools: [{ type: 'web_search_20250305', name: 'web_search', allowed_domains: ['openai.com'] }]
+                }
+            }, mockReply);
+
+            expect(mockCreateChatCompletion).not.toHaveBeenCalled();
+            expect(mockReply.send).toHaveBeenCalledWith(expect.objectContaining({
+                content: expect.arrayContaining([
+                    expect.objectContaining({ type: 'server_tool_use' }),
+                    expect.objectContaining({ type: 'web_search_tool_result' }),
+                ])
+            }));
+        });
+
+        it('should short-circuit future-version Anthropic web search tool schemas', async () => {
+            global.fetch = jest.fn().mockResolvedValue({
+                ok: true,
+                text: async () => `
+                    <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fopenai.com%2Fnewsroom%2F&amp;rut=abc">OpenAI News</a>
+                `,
+            } as Response);
+
+            const handler = handlersModule.createMessagesHandler(config);
+
+            await handler({
+                body: {
+                    model: 'claude-haiku-4-5-20251001',
+                    max_tokens: 128,
+                    stream: false,
+                    messages: [{ role: 'user', content: 'Perform a web search for the query: OpenAI latest news 2026' }],
+                    tools: [{ type: 'web_search_20991231', name: 'web_search', allowed_domains: ['openai.com'] }]
+                }
+            }, mockReply);
+
+            expect(mockCreateChatCompletion).not.toHaveBeenCalled();
             expect(mockReply.send).toHaveBeenCalled();
         });
 

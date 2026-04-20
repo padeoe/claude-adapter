@@ -11,6 +11,7 @@ import { validateAnthropicRequest, formatValidationErrors } from '../utils/valid
 import { logger, RequestLogger } from '../utils/logger';
 import { recordUsage } from '../utils/tokenUsage';
 import { recordError } from '../utils/errorLog';
+import { handleAnthropicWebSearchRequest, isAnthropicWebSearchRequest } from './webSearch';
 
 // Request ID counter for unique identification
 let requestIdCounter = 0;
@@ -116,6 +117,13 @@ export function createMessagesHandler(config: AdapterConfig) {
             const isStreaming = anthropicRequest.stream ?? false;
 
             log.info(`→ ${targetModel} [sent]`);
+
+            if (isAnthropicWebSearchRequest(anthropicRequest)) {
+                log.info('Handling Anthropic web_search request locally');
+                await handleAnthropicWebSearchRequest(anthropicRequest, reply);
+                log.info(`← ${targetModel} [received]`);
+                return;
+            }
 
             // Determine tool calling style from config
             const toolStyle = config.toolFormat || 'native';
@@ -261,4 +269,3 @@ function handleError(
     const errorResponse = createErrorResponse(error, statusCode);
     reply.code(errorResponse.status).send({ error: errorResponse.error });
 }
-
