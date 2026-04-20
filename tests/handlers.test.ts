@@ -57,6 +57,7 @@ jest.mock('../src/converters/xmlStreaming', () => ({
 // Import the handlers module to test generateRequestId
 // We need to access internal functions, so we'll test through the exported module
 const handlersModule = require('../src/server/handlers');
+const convertRequestToOpenAI = require('../src/converters/request').convertRequestToOpenAI;
 
 describe('Request Handlers', () => {
     describe('createMessagesHandler', () => {
@@ -189,6 +190,7 @@ describe('Error Response Handling', () => {
 
         beforeEach(() => {
             jest.clearAllMocks();
+            convertRequestToOpenAI.mockReturnValue({ model: 'gpt-4', messages: [] });
             mockReply = {
                 header: jest.fn().mockReturnThis(),
                 code: jest.fn().mockReturnThis(),
@@ -269,6 +271,148 @@ describe('Error Response Handling', () => {
             await handler({ body: { ...mockRequestBase, stream: false } }, mockReply);
             // Verify no error was thrown and function completed
             expect(mockReply.send).toHaveBeenCalled();
+        });
+
+        it('should retry non-streaming named tool_choice with required for a single tool', async () => {
+            const handler = handlersModule.createMessagesHandler(config);
+
+            convertRequestToOpenAI.mockReturnValue({
+                model: 'gpt-4',
+                messages: [],
+                tools: [{
+                    type: 'function',
+                    function: {
+                        name: 'WebSearch',
+                        description: 'Search the web',
+                        parameters: { type: 'object', properties: {} }
+                    }
+                }],
+                tool_choice: {
+                    type: 'function',
+                    function: { name: 'WebSearch' }
+                }
+            });
+
+            const unsupportedNamedToolChoiceError = Object.assign(
+                new Error("400 Unknown parameter: 'tool_choice.function'."),
+                { status: 400, type: 'invalid_request_error' }
+            );
+
+            mockCreateChatCompletion
+                .mockRejectedValueOnce(unsupportedNamedToolChoiceError)
+                .mockResolvedValueOnce({
+                    id: 'chatcmpl-123',
+                    choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [] } }],
+                    usage: { prompt_tokens: 10, completion_tokens: 5 },
+                    model: 'gpt-4'
+                });
+
+            await handler({ body: { ...mockRequestBase, stream: false } }, mockReply);
+
+            expect(mockCreateChatCompletion).toHaveBeenCalledTimes(2);
+            expect(mockCreateChatCompletion.mock.calls[0][0].tool_choice).toEqual({
+                type: 'function',
+                function: { name: 'WebSearch' }
+            });
+            expect(mockCreateChatCompletion.mock.calls[1][0].tool_choice).toBe('required');
+            expect(mockReply.send).toHaveBeenCalled();
+        });
+
+        it('should retry streaming named tool_choice with auto for multiple tools', async () => {
+            const handler = handlersModule.createMessagesHandler(config);
+
+            convertRequestToOpenAI.mockReturnValue({
+                model: 'gpt-4',
+                messages: [],
+                tools: [
+                    {
+                        type: 'function',
+                        function: {
+                            name: 'WebSearch',
+                            description: 'Search the web',
+                            parameters: { type: 'object', properties: {} }
+                        }
+                    },
+                    {
+                        type: 'function',
+                        function: {
+                            name: 'ReadPage',
+                            description: 'Read a page',
+                            parameters: { type: 'object', properties: {} }
+                        }
+                    }
+                ],
+                tool_choice: {
+                    type: 'function',
+                    function: { name: 'WebSearch' }
+                }
+            });
+
+            const unsupportedNamedToolChoiceError = Object.assign(
+                new Error("400 Unknown parameter: 'tool_choice.function'."),
+                { status: 400, type: 'invalid_request_error' }
+            );
+
+            const mockStream = {
+                [Symbol.asyncIterator]: async function* () {
+                    yield { choices: [{ delta: { content: 'Hi' } }] };
+                }
+            };
+
+            mockCreateChatCompletion
+                .mockRejectedValueOnce(unsupportedNamedToolChoiceError)
+                .mockResolvedValueOnce(mockStream);
+
+            const streamOpenAIToAnthropic = require('../src/converters/streaming').streamOpenAIToAnthropic;
+
+            await handler({ body: { ...mockRequestBase, stream: true } }, mockReply);
+
+            expect(mockCreateChatCompletion).toHaveBeenCalledTimes(2);
+            expect(mockCreateChatCompletion.mock.calls[0][0].tool_choice).toEqual({
+                type: 'function',
+                function: { name: 'WebSearch' }
+            });
+            expect(mockCreateChatCompletion.mock.calls[1][0].tool_choice).toBe('auto');
+            expect(mockCreateChatCompletion.mock.calls[1][0].stream).toBe(true);
+            expect(streamOpenAIToAnthropic).toHaveBeenCalled();
+        });
+
+        it('should not retry unrelated 400 errors', async () => {
+            const handler = handlersModule.createMessagesHandler(config);
+
+            convertRequestToOpenAI.mockReturnValue({
+                model: 'gpt-4',
+                messages: [],
+                tools: [{
+                    type: 'function',
+                    function: {
+                        name: 'WebSearch',
+                        description: 'Search the web',
+                        parameters: { type: 'object', properties: {} }
+                    }
+                }],
+                tool_choice: {
+                    type: 'function',
+                    function: { name: 'WebSearch' }
+                }
+            });
+
+            const unrelatedBadRequestError = Object.assign(
+                new Error('400 Unsupported value for tool_choice.'),
+                { status: 400, type: 'invalid_request_error' }
+            );
+
+            mockCreateChatCompletion.mockRejectedValueOnce(unrelatedBadRequestError);
+
+            await handler({ body: { ...mockRequestBase, stream: false } }, mockReply);
+
+            expect(mockCreateChatCompletion).toHaveBeenCalledTimes(1);
+            expect(mockReply.code).toHaveBeenCalledWith(400);
+            expect(mockReply.send).toHaveBeenCalledWith(expect.objectContaining({
+                error: expect.objectContaining({
+                    type: 'invalid_request_error'
+                })
+            }));
         });
     });
 });

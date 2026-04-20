@@ -22,6 +22,68 @@ function generateRequestId(): string {
     return `req_${timestamp}_${counter} `;
 }
 
+function isNamedToolChoice(toolChoice: unknown): toolChoice is { type: 'function'; function: { name: string } } {
+    return typeof toolChoice === 'object'
+        && toolChoice !== null
+        && (toolChoice as any).type === 'function'
+        && typeof (toolChoice as any).function?.name === 'string';
+}
+
+function extractErrorMessage(error: unknown): string {
+    if (error instanceof Error && error.message) {
+        return error.message;
+    }
+
+    const candidates = [
+        (error as any)?.error?.message,
+        (error as any)?.response?.error?.message,
+        (error as any)?.response?.message,
+        (error as any)?.message,
+    ];
+
+    return candidates.find((message): message is string => typeof message === 'string') || '';
+}
+
+function shouldRetryWithToolChoiceFallback(error: unknown, openaiRequest: any): boolean {
+    return isNamedToolChoice(openaiRequest?.tool_choice)
+        && (error as any)?.status === 400
+        && extractErrorMessage(error).includes("Unknown parameter: 'tool_choice.function'.");
+}
+
+function getFallbackToolChoice(openaiRequest: any): 'required' | 'auto' {
+    return Array.isArray(openaiRequest?.tools) && openaiRequest.tools.length === 1
+        ? 'required'
+        : 'auto';
+}
+
+async function createCompletionWithFallback(
+    openai: OpenAI,
+    openaiRequest: any,
+    log: RequestLogger
+): Promise<any> {
+    try {
+        return await openai.chat.completions.create(openaiRequest);
+    } catch (error) {
+        if (!shouldRetryWithToolChoiceFallback(error, openaiRequest)) {
+            throw error;
+        }
+
+        const fallbackToolChoice = getFallbackToolChoice(openaiRequest);
+        const namedTool = openaiRequest.tool_choice.function.name;
+
+        log.warn('Retrying request with tool_choice compatibility fallback', {
+            namedTool,
+            fallbackToolChoice,
+            toolCount: Array.isArray(openaiRequest.tools) ? openaiRequest.tools.length : 0,
+        });
+
+        return openai.chat.completions.create({
+            ...openaiRequest,
+            tool_choice: fallbackToolChoice,
+        });
+    }
+}
+
 /**
  * Handle POST /v1/messages requests
  */
@@ -102,10 +164,10 @@ async function handleNonStreamingRequest(
 ): Promise<void> {
     log.debug('Making non-streaming request');
 
-    const response = await openai.chat.completions.create({
+    const response = await createCompletionWithFallback(openai, {
         ...openaiRequest,
         stream: false,
-    });
+    }, log);
 
     log.debug('Response received', {
         finishReason: response.choices[0]?.finish_reason,
@@ -142,10 +204,10 @@ async function handleStreamingRequest(
 ): Promise<void> {
     log.debug('Making streaming request');
 
-    const stream = await openai.chat.completions.create({
+    const stream = await createCompletionWithFallback(openai, {
         ...openaiRequest,
         stream: true,
-    } as OpenAI.ChatCompletionCreateParamsStreaming);
+    } as OpenAI.ChatCompletionCreateParamsStreaming, log);
 
     await streamOpenAIToAnthropic(stream as any, reply, originalModel, provider);
     log.debug('Streaming completed');
@@ -199,5 +261,4 @@ function handleError(
     const errorResponse = createErrorResponse(error, statusCode);
     reply.code(errorResponse.status).send({ error: errorResponse.error });
 }
-
 
